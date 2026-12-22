@@ -244,7 +244,9 @@ namespace :prerelease do
        %i[pr_number run_number run_attempt] =>
          %w[leiningen:ensure] do |_, args|
     %i[pr_number run_number run_attempt].each do |name|
-      raise "Missing task argument: #{name}" if args[name].to_s.empty?
+      next if args[name].to_s.match?(/\A\d+\z/)
+
+      raise "Task argument must be a number: #{name}"
     end
 
     version_pattern = /\A(\(defproject \S+ ")([^"]+)(")/
