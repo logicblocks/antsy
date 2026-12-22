@@ -1,15 +1,14 @@
 # frozen_string_literal: true
 
 require 'confidante'
-require 'rake_circle_ci'
 require 'rake_git'
 require 'rake_git_crypt'
 require 'rake_github'
 require 'rake_gpg'
+require 'rake_infrablocks'
 require 'rake_leiningen'
-require 'rake_ssh'
+require 'rake_slack'
 require 'rubocop/rake_task'
-require 'yaml'
 
 task default: %i[
   build:code:fix
@@ -64,13 +63,6 @@ namespace :encryption do
 end
 
 namespace :keys do
-  namespace :deploy do
-    RakeSSH.define_key_tasks(
-      path: 'config/secrets/ci/',
-      comment: 'maintainers@logicblocks.io'
-    )
-  end
-
   namespace :secrets do
     namespace :gpg do
       RakeGPG.define_generate_key_task(
@@ -101,7 +93,6 @@ namespace :secrets do
   desc 'Generate all generatable secrets.'
   task regenerate: %w[
     encryption:passphrase:generate
-    keys:deploy:generate
     keys:secrets:generate
   ]
 
@@ -117,60 +108,105 @@ namespace :secrets do
   task rotate: [:'git_crypt:reinstall']
 end
 
-RakeCircleCI.define_project_tasks(
-  namespace: :circle_ci,
-  project_slug: 'github/logicblocks/antsy'
-) do |t|
-  circle_ci_config =
-    YAML.load_file('config/secrets/circle_ci/config.yaml')
-
-  t.api_token = circle_ci_config['circle_ci_api_token']
-  t.environment_variables = {
-    ENCRYPTION_PASSPHRASE:
-        File.read('config/secrets/ci/encryption.passphrase')
-          .chomp
-  }
-  t.checkout_keys = []
-  t.ssh_keys = [
-    {
-      hostname: 'github.com',
-      private_key: File.read('config/secrets/ci/ssh.private')
-    }
-  ]
-end
-
+# rubocop:disable Metrics/BlockLength
 RakeGithub.define_repository_tasks(
   namespace: :github,
   repository: 'logicblocks/antsy'
 ) do |t|
-  github_config =
-    YAML.load_file('config/secrets/github/config.yaml')
+  # Resolve the operator's own token once and fail fast: a missing or empty
+  # one would otherwise surface later as an opaque Octokit 401.
+  github_token = ENV['GITHUB_TOKEN'].to_s.strip
+  if github_token.empty?
+    github_token = begin
+      `gh auth token`
+    rescue Errno::ENOENT
+      ''
+    end.strip
+  end
+  if github_token.empty?
+    raise 'No GitHub token available: set GITHUB_TOKEN or run `gh auth login`'
+  end
 
-  t.access_token = github_config['github_personal_access_token']
-  t.deploy_keys = [
-    {
-      title: 'CircleCI',
-      public_key: File.read('config/secrets/ci/ssh.public')
-    }
+  t.access_token = github_token
+
+  # Guard against a locked clone: without it, github:secrets:ensure would
+  # upload git-crypt ciphertext as the secret.
+  passphrase_path = 'config/secrets/ci/encryption.passphrase'
+  unless File.exist?(passphrase_path)
+    raise "#{passphrase_path} not found: provisioning needs the " \
+          'git-crypted CI passphrase; run from the repo root in an ' \
+          'unlocked clone'
+  end
+  passphrase = File.binread(passphrase_path)
+  if passphrase.start_with?("\x00GITCRYPT")
+    raise 'encryption.passphrase is git-crypt ciphertext: unlock the ' \
+          'clone before provisioning'
+  end
+  t.secrets = [
+    { name: 'ENCRYPTION_PASSPHRASE', value: passphrase.chomp }
   ]
+  t.environments = [
+    { name: 'release', reviewers: [{ team: 'maintainers' }] }
+  ]
+end
+# rubocop:enable Metrics/BlockLength
+
+namespace :slack do
+  RakeSlack.define_notification_tasks do |t|
+    t.bot_token = ENV.fetch('SLACK_BOT_TOKEN', nil)
+    t.routing_rules = [
+      { when: { type: 'on_hold' },
+        channel: 'C038EDCRSQJ', format: :on_hold },  # release
+      { when: { actor: 'dependabot[bot]', outcome: 'success' },
+        channel: 'C03N711HVDG', format: :success },  # builds-dependabot
+      { when: { actor: 'dependabot[bot]' },
+        channel: 'C03N711HVDG', format: :failure },  # builds-dependabot
+      { when: { outcome: 'success' },
+        channel: 'C023XUE76GH', format: :success },  # builds
+      { when: {},
+        channel: 'C023XUE76GH', format: :failure } # builds
+    ]
+  end
+end
+
+namespace :repository do
+  desc 'Set the git author for CI'
+  task :set_ci_author do
+    sh 'git config --global user.name "LogicBlocks CI"'
+    sh 'git config --global user.email "ci@logicblocks.io"'
+  end
+
+  desc 'Import the CI GPG key and set it as the git signing key'
+  task :set_ci_signing_key do
+    # Leiningen reads its Clojars credentials and signs tags and artefacts
+    # with this key, and unlocking git-crypt does not leave it in the keyring.
+    key_path = 'config/secrets/ci/gpg.private'
+    sh "gpg --batch --import #{key_path}"
+
+    key_listing = `gpg --batch --show-keys --with-colons #{key_path}`
+    fingerprint = key_listing[/^fpr:+([0-9A-F]+):/, 1]
+    raise "Could not read a fingerprint from #{key_path}" unless fingerprint
+
+    sh "git config --global user.signingkey #{fingerprint}"
+  end
 end
 
 namespace :pipeline do
-  desc 'Prepare CircleCI Pipeline'
+  desc 'Prepare GitHub Actions pipeline'
   task prepare: %i[
-    circle_ci:env_vars:ensure
-    circle_ci:checkout_keys:ensure
-    circle_ci:ssh_keys:ensure
-    github:deploy_keys:ensure
+    github:secrets:ensure
+    github:environments:ensure
   ]
 end
 
 RuboCop::RakeTask.new
 
+RakeInfrablocks.define_workflow_tasks
+
 namespace :build do
   namespace :code do
-    desc 'Run all checks on the test code'
-    task check: [:rubocop]
+    desc 'Run all checks on the build code and workflows'
+    task check: %i[rubocop workflows:lint]
 
     desc 'Attempt to automatically fix issues with the test code'
     task fix: [:'rubocop:autocorrect_all']
@@ -198,5 +234,34 @@ namespace :library do
       name: :release,
       profile: 'release'
     )
+  end
+end
+
+namespace :prerelease do
+  desc 'Deploy a namespaced pre-release to Clojars ' \
+       '(PR CI only; no commit, no tag, no push)'
+  task :publish,
+       %i[pr_number run_number run_attempt] =>
+         %w[leiningen:ensure] do |_, args|
+    %i[pr_number run_number run_attempt].each do |name|
+      next if args[name].to_s.match?(/\A\d+\z/)
+
+      raise "Task argument must be a number: #{name}"
+    end
+
+    version_pattern = /\A(\(defproject \S+ ")([^"]+)(")/
+    source = File.read('project.clj')
+    base = source[version_pattern, 2]
+    raise 'Could not read the version from project.clj' unless base
+
+    version = "#{base}.pr#{args.pr_number}" \
+              ".#{args.run_number}.#{args.run_attempt}"
+    begin
+      File.write('project.clj',
+                 source.sub(version_pattern, "\\1#{version}\\3"))
+      sh "#{RubyLeiningen.configuration.binary} deploy"
+    ensure
+      File.write('project.clj', source)
+    end
   end
 end
