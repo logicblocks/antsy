@@ -1,0 +1,125 @@
+name: Pull Request
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install tools
+        uses: infrablocks/github-actions/asdf_install@v1
+      - name: Lint workflows
+        run: ./go workflows:lint
+      - name: Check
+        run: ./go library:check
+      - name: Notify Slack
+        if: ${{ !cancelled() }}
+        # arbitre ignore=continue-on-error
+        continue-on-error: true
+        run: ./go "slack:notify[${{ job.status }}]"
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+  test:
+    needs: [check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install tools
+        uses: infrablocks/github-actions/asdf_install@v1
+      - name: Test
+        run: ./go library:test:unit
+      - name: Notify Slack
+        if: ${{ !cancelled() }}
+        # arbitre ignore=continue-on-error
+        continue-on-error: true
+        run: ./go "slack:notify[${{ job.status }}]"
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+  prerelease:
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Fork and Dependabot pull requests have no secrets to publish with.
+    # user.login is the pull request's author, unlike github.actor
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    # Queued per pull request, as a cancelled deploy can be left half done
+    concurrency:
+      group: pr-prerelease-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install tools
+        uses: infrablocks/github-actions/asdf_install@v1
+      - name: Install secrets tools
+        run: ./scripts/ci/common/install-git-crypt.sh
+      - name: Unlock git-crypt
+        run: ./go git_crypt:unlock_with_encrypted_gpg_key
+        env:
+          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+      - name: Set CI signing key
+        run: ./go repository:set_ci_signing_key
+      - name: Configure Clojars credentials
+        run: ./scripts/ci/common/configure-clojars.sh
+      - name: Publish prerelease
+        run: ./go "prerelease:publish[$PR_NUMBER,$RUN_NUMBER,$RUN_ATTEMPT]"
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+      - name: Notify Slack
+        if: ${{ !cancelled() }}
+        # arbitre ignore=continue-on-error
+        continue-on-error: true
+        run: ./go "slack:notify[${{ job.status }}]"
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+  merge-pull-request:
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The pull request's author, not github.actor, which is whoever last
+    # touched it
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install tools
+        uses: infrablocks/github-actions/asdf_install@v1
+      - name: Merge pull request
+        # --match-head-commit fails the merge if a commit landed after the
+        # checks passed
+        run: gh pr merge --merge --match-head-commit "$HEAD_SHA" "$PR_URL" --subject "$PR_TITLE [skip ci]"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Notify Slack
+        if: ${{ !cancelled() }}
+        # arbitre ignore=continue-on-error
+        continue-on-error: true
+        run: ./go "slack:notify[${{ job.status }}]"
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
